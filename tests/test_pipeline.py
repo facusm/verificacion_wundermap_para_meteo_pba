@@ -179,9 +179,10 @@ class TestScraper:
 
     def test_build_wu_link(self):
         link = _build_wu_link("ICOLN10", "2026-01-15")
-        assert "ICOLN10" in link
-        assert "2026-01-15" in link
-        assert "graph" in link
+        assert link == "https://www.wunderground.com/dashboard/pws/ICOLN10/graph/2026-01-15/2026-01-15/daily"
+
+        link_date = _build_wu_link(" ICOLN10 ", datetime.date(2026, 11, 28))
+        assert link_date == "https://www.wunderground.com/dashboard/pws/ICOLN10/graph/2026-11-28/2026-11-28/daily"
 
     def test_compact_station_day_records_preserves_peaks_and_windy_rows(self):
         # 200 registros sub-horarios de un día (la mayoría 0 mm y viento < 25 km/h)
@@ -585,6 +586,152 @@ class TestExport:
         })
         result = export_precipitacion(empty_df, empty_df, resumen, "2026-01-15", "2026-01-15")
         assert result.getbuffer().nbytes > 0
+
+    def test_wu_links_explicit_date_across_modes_and_exports(self):
+        import io
+        import re
+        from openpyxl import load_workbook
+
+        catalog = [
+            {
+                "station_id": "TEST1",
+                "lat": -34.7,
+                "lon": -58.3,
+                "zona_dc": "Zona I",
+                "municipio": "Quilmes",
+                "nombre": "Test 1",
+                "origen": "base_verificada",
+                "qc_status": 1,
+            }
+        ]
+
+        # Datos en modo daily (2 días cerrados)
+        daily_obs = [
+            {
+                "obsTimeLocal": "2026-11-24 23:50:00",
+                "qcStatus": 1,
+                "metric": {
+                    "precipTotal": 20.0,
+                    "windspeedHigh": 55.0,
+                    "windspeedAvg": 30.0,
+                    "windgustHigh": 65.0,
+                },
+            },
+            {
+                "obsTimeLocal": "2026-11-25 23:50:00",
+                "qcStatus": 1,
+                "metric": {
+                    "precipTotal": 25.0,
+                    "windspeedHigh": 40.0,
+                    "windspeedAvg": 25.0,
+                    "windgustHigh": 72.0,
+                },
+            },
+        ]
+        df_daily, _ = _parse_daily_observations(daily_obs, "TEST1")
+
+        # Dato en modo all (con hora exacta)
+        df_all = pd.DataFrame({
+            "Hora_local": ["14:15"],
+            "Viento_medio (km/h)": [50.0],
+            "Rafagas (km/h)": [85.0],
+            "Precipitacion (mm)": [18.0],
+            "qcStatus": [1],
+            "Fecha": ["2026-11-26"],
+            "Estacion": ["TEST1"],
+        })
+
+        consolidated = consolidate_raw_data([df_daily, df_all], catalog)
+        link_pattern = re.compile(
+            r"^https://www\.wunderground\.com/dashboard/pws/TEST1/graph/(\d{4}-\d{2}-\d{2})/\1/daily$"
+        )
+
+        # Cada fila en consolidado, pp_diaria, viento_detalle y viento_resumen apunta a su Fecha exacta
+        pp_diaria = verificacion_precipitacion_diaria(consolidated, umbral_mm=15.0)
+        viento_det = verificacion_viento(consolidated, umbral_kmh=60.0)
+        viento_res = resumen_rafaga_maxima(consolidated, umbral_kmh=60.0)
+
+        for df_check in [consolidated, pp_diaria, viento_det, viento_res]:
+            assert not df_check.empty
+            for _, row in df_check.iterrows():
+                m = link_pattern.match(row["Link"])
+                assert m is not None, f"Formato de link inválido: {row['Link']}"
+                assert m.group(1) == str(row["Fecha"])
+
+        # Acumulado multi-día apunta a fecha_fin explícita del intervalo (ej. 2026-11-27)
+        pp_acum = verificacion_precipitacion_acumulada(
+            consolidated, umbral_mm=15.0, total_dias=4, fecha_fin="2026-11-27"
+        )
+        assert (
+            pp_acum.iloc[0]["Link"]
+            == "https://www.wunderground.com/dashboard/pws/TEST1/graph/2026-11-27/2026-11-27/daily"
+        )
+
+        # Sin fecha_fin explícita, toma la fecha más reciente del dataset (2026-11-26, no la primera 2026-11-24)
+        pp_acum_fallback = verificacion_precipitacion_acumulada(consolidated, umbral_mm=15.0)
+        assert (
+            pp_acum_fallback.iloc[0]["Link"]
+            == "https://www.wunderground.com/dashboard/pws/TEST1/graph/2026-11-26/2026-11-26/daily"
+        )
+
+        # Verificar hipervínculos en los .xlsx exportados
+        resumen_z = resumen_por_zona(pp_diaria, viento_res)
+        xlsx_pp = export_precipitacion(
+            pp_diaria, pp_acum, resumen_z, "2026-11-24", "2026-11-27", por_zona_dc=True
+        )
+        wb_pp = load_workbook(io.BytesIO(xlsx_pp.getvalue()))
+
+        for fecha in ["2026-11-24", "2026-11-25", "2026-11-26"]:
+            ws = wb_pp[fecha]
+            headers = [c.value for c in ws[1]]
+            link_col = headers.index("Link") + 1
+            target = ws.cell(row=2, column=link_col).hyperlink.target
+            assert target == f"https://www.wunderground.com/dashboard/pws/TEST1/graph/{fecha}/{fecha}/daily"
+
+        ws_acum = wb_pp["Acumulado_Total"]
+        acum_headers = [c.value for c in ws_acum[1]]
+        acum_link_col = acum_headers.index("Link") + 1
+        assert (
+            ws_acum.cell(row=2, column=acum_link_col).hyperlink.target
+            == "https://www.wunderground.com/dashboard/pws/TEST1/graph/2026-11-27/2026-11-27/daily"
+        )
+
+        xlsx_v = export_viento(viento_det, viento_res, resumen_z, "2026-11-24", "2026-11-27")
+        wb_v = load_workbook(io.BytesIO(xlsx_v.getvalue()))
+        ws_v_res = wb_v["Resumen_por_Zona_DC"]
+        v_headers = [c.value for c in ws_v_res[1]]
+        v_fecha_col = v_headers.index("Fecha") + 1
+        v_link_col = v_headers.index("Link") + 1
+        for r in range(2, ws_v_res.max_row + 1):
+            row_fecha = ws_v_res.cell(row=r, column=v_fecha_col).value
+            row_target = ws_v_res.cell(row=r, column=v_link_col).hyperlink.target
+            assert (
+                row_target
+                == f"https://www.wunderground.com/dashboard/pws/TEST1/graph/{row_fecha}/{row_fecha}/daily"
+            )
+
+        ws_v_day = wb_v["2026-11-24"]
+        vd_headers = [c.value for c in ws_v_day[1]]
+        vd_link_col = vd_headers.index("Link") + 1
+        assert (
+            ws_v_day.cell(row=2, column=vd_link_col).hyperlink.target
+            == "https://www.wunderground.com/dashboard/pws/TEST1/graph/2026-11-24/2026-11-24/daily"
+        )
+
+    def test_app_cache_bypass_for_today_and_no_bare_wu_links(self):
+        import app
+
+        hoy = datetime.date(2026, 11, 29)
+        ayer = datetime.date(2026, 11, 28)
+        hace_5d = datetime.date(2026, 11, 24)
+
+        assert app.should_bypass_scrape_cache(hoy, hoy, hoy) is True
+        assert app.should_bypass_scrape_cache(hace_5d, hoy, hoy) is True
+        assert app.should_bypass_scrape_cache(hace_5d, ayer, hoy) is False
+
+        app_source = (ROOT / "app.py").read_text(encoding="utf-8")
+        assert "@st.cache_data(ttl=21600" in app_source
+        assert 'f"https://www.wunderground.com/dashboard/pws/{' not in app_source
 
 
 # ═══════════════════════════════════════════════════════════════════════

@@ -10,8 +10,7 @@ y filtrado previo por Zona, Origen y QC Status.
 
 import gc
 import json
-import datetime
-from datetime import datetime, timezone, timedelta
+from datetime import datetime
 import pathlib
 
 import pandas as pd
@@ -19,7 +18,13 @@ import streamlit as st
 
 from src.geo import ZONA_ORDER, load_zonas_simple
 from src.stations import load_catalog, build_catalog, catalog_summary, BASE_STATIONS
-from src.scraper import scrape_date_range, plan_scrape_strategy, generate_date_range
+from src.scraper import (
+    scrape_date_range,
+    plan_scrape_strategy,
+    generate_date_range,
+    _build_wu_link,
+    TZ_AR,
+)
 from src.processing import (
     consolidate_raw_data,
     verificacion_precipitacion_diaria,
@@ -53,18 +58,25 @@ def cached_load_catalog():
     return load_catalog(DATA_DIR)
 
 
-@st.cache_data(ttl=900, max_entries=1, show_spinner=False)
+@st.cache_data(ttl=21600, max_entries=1, show_spinner=False)
 def cached_scrape(station_ids_tuple, fecha_inicio, fecha_fin):
     """
-    Ejecuta scraping con caché (max_entries=1 para liberar RAM en Streamlit Cloud).
-    TTL 15 min / tupla de station_ids para hashability.
+    Ejecuta scraping con caché de 6 h (21600 s) para días cerrados
+    (max_entries=1 para liberar RAM en Streamlit Cloud).
+    Tupla de station_ids para hashability.
     """
     dfs, metrics = scrape_date_range(
         list(station_ids_tuple),
         fecha_inicio,
         fecha_fin,
     )
-    return dfs, metrics
+    now_ar = datetime.now(TZ_AR)
+    return dfs, metrics, now_ar.strftime("%d/%m/%Y %H:%M hs"), now_ar.timestamp()
+
+
+def should_bypass_scrape_cache(fecha_inicio, fecha_fin, hoy_ar_date) -> bool:
+    """Devuelve True si el rango incluye hoy_ar y debe consultar en vivo sin caché."""
+    return fecha_inicio <= hoy_ar_date <= fecha_fin
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -82,7 +94,7 @@ st.sidebar.markdown("### Verificación de EMAs")
 
 # ── SECCIÓN 1: PARÁMETROS DE CONSULTA (DESCARGA) ─────────────────────
 # Fecha actual en Argentina (UTC-3)
-hoy_ar = datetime.now(timezone(timedelta(hours=-3))).date()
+hoy_ar = datetime.now(TZ_AR).date()
 
 st.sidebar.markdown("---")
 st.sidebar.subheader("📅 Rango de fechas")
@@ -247,10 +259,30 @@ if ejecutar:
     # ─── Scraping ─────────────────────────────────────────────────────
     progress_bar = st.progress(0, text=f"Consultando {len(station_ids)} estaciones...")
 
+    incluye_hoy = should_bypass_scrape_cache(fecha_inicio, fecha_fin, hoy_ar)
+    started_ts = datetime.now(TZ_AR).timestamp()
+
     with st.spinner(f"Consultando {len(station_ids)} EMAs para {n_dias} día(s) (modo {strategy['mode']})..."):
-        dfs, metrics = cached_scrape(
-            tuple(station_ids), fecha_inicio, fecha_fin
-        )
+        if incluye_hoy:
+            dfs, metrics = scrape_date_range(
+                station_ids,
+                fecha_inicio,
+                fecha_fin,
+                hoy_ar=hoy_ar,
+            )
+            last_fetch_time = datetime.now(TZ_AR).strftime("%d/%m/%Y %H:%M hs")
+            fetch_source = "en vivo"
+        else:
+            dfs, metrics, cached_time_str, cached_epoch = cached_scrape(
+                tuple(station_ids), fecha_inicio, fecha_fin
+            )
+            last_fetch_time = cached_time_str
+            from_cache = cached_epoch < started_ts
+            fetch_source = (
+                "desde caché de días cerrados"
+                if from_cache
+                else "días cerrados · en vivo, guardado en caché 6 h"
+            )
 
     progress_bar.progress(1.0, text=f"✅ Consulta completada ({metrics.ok} exitosas, {metrics.sin_datos} sin datos)")
 
@@ -264,6 +296,8 @@ if ejecutar:
     st.session_state["raw_metrics"] = metrics
     st.session_state["stations_queried"] = stations_to_query
     st.session_state["station_ids_queried"] = station_ids
+    st.session_state["last_fetch_time"] = last_fetch_time
+    st.session_state["last_fetch_source"] = fetch_source
     st.session_state["fetched_meta"] = {
         "fecha_inicio": fecha_inicio,
         "fecha_fin": fecha_fin,
@@ -319,11 +353,14 @@ if "df_raw" in st.session_state and st.session_state["df_raw"] is not None:
     if not df_active.empty and "Zona DC" in df_active.columns:
         df_active = df_active[df_active["Zona DC"].isin(zonas_seleccionadas)].copy()
 
+    fi_str = meta["fecha_inicio"].strftime("%Y-%m-%d")
+    ff_str = meta["fecha_fin"].strftime("%Y-%m-%d")
+
     # 4. Umbrales reactivos y tablas derivadas
     n_dias_periodo = (meta["fecha_fin"] - meta["fecha_inicio"]).days + 1
     pp_diaria = verificacion_precipitacion_diaria(df_active, umbral_pp)
     pp_acumulada = verificacion_precipitacion_acumulada(
-        df_active, umbral_pp, total_dias=n_dias_periodo
+        df_active, umbral_pp, total_dias=n_dias_periodo, fecha_fin=ff_str
     )
     viento_detalle = verificacion_viento(df_active, umbral_viento)
     viento_resumen = resumen_rafaga_maxima(df_active, umbral_viento)
@@ -339,9 +376,6 @@ if "df_raw" in st.session_state and st.session_state["df_raw"] is not None:
     ]
     active_station_ids = [s["station_id"] for s in active_stations]
     audit_df = get_audit_info(active_station_ids, df_active, catalog)
-
-    fi_str = meta["fecha_inicio"].strftime("%Y-%m-%d")
-    ff_str = meta["fecha_fin"].strftime("%Y-%m-%d")
 
     # ─── KPIs ─────────────────────────────────────────────────────────
     st.markdown("---")
@@ -362,6 +396,12 @@ if "df_raw" in st.session_state and st.session_state["df_raw"] is not None:
     if not viento_detalle.empty:
         zonas_con_alerta.update(viento_detalle["Zona DC"].unique())
     kpi5.metric("🗺️ Zonas afectadas", len(zonas_con_alerta))
+
+    last_fetch_time = st.session_state.get("last_fetch_time")
+    last_fetch_source = st.session_state.get("last_fetch_source", "")
+    if last_fetch_time:
+        source_text = f" ({last_fetch_source})" if last_fetch_source else ""
+        st.caption(f"🕒 Última verificación: {last_fetch_time}{source_text}")
 
     # ─── Botones de descarga ──────────────────────────────────────────
     st.markdown("---")
@@ -734,7 +774,7 @@ if "df_raw" in st.session_state and st.session_state["df_raw"] is not None:
                     if info.get("ajuste_costero"):
                         popup_parts.append("Ajuste costero: Sí (tolerancia marina)<br>")
 
-                    link = f"https://www.wunderground.com/dashboard/pws/{ema_id}"
+                    link = _build_wu_link(ema_id, ff_str)
                     popup_parts.append(f'<a href="{link}" target="_blank">Ver en WU</a>')
 
                     mun_label = f" - {info['municipio']}" if info.get("municipio") else ""

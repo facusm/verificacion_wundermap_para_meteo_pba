@@ -5,6 +5,9 @@ y generación de tablas de verificación para precipitación y viento,
 con propagación de origen y QC.
 """
 
+from datetime import date
+from typing import Optional, Union
+
 import pandas as pd
 
 from src.geo import ZONA_ORDER
@@ -57,9 +60,10 @@ def consolidate_raw_data(
         df["QC"] = pd.to_numeric(catalog_qc, errors="coerce").fillna(1).astype("Int8")
 
     # Agregar link antes de convertir Estacion/Fecha a category
-    df["Link"] = df.apply(
-        lambda row: _build_wu_link(str(row["Estacion"]), str(row["Fecha"])), axis=1
-    )
+    df["Link"] = [
+        _build_wu_link(str(est), str(fch))
+        for est, fch in zip(df["Estacion"], df["Fecha"])
+    ]
 
     # Downcasting numérico (float32)
     for col in ["Viento_medio (km/h)", "Rafagas (km/h)", "Precipitacion (mm)"]:
@@ -132,10 +136,12 @@ def verificacion_precipitacion_acumulada(
     df: pd.DataFrame,
     umbral_mm: float = 15.0,
     total_dias: int = 1,
+    fecha_fin: Optional[Union[str, date]] = None,
 ) -> pd.DataFrame:
     """
     Acumulado total del período por estación.
     Suma los acumulados diarios (max por día) sobre todos los días con datos.
+    El Link apunta a fecha_fin (último día del intervalo consultado).
     """
     cols = ["Zona DC", "Municipio", "Estacion", "Dias_con_datos", "Precipitacion (mm)", "Origen", "QC", "Link"]
     if df.empty or "Precipitacion (mm)" not in df.columns:
@@ -164,12 +170,24 @@ def verificacion_precipitacion_acumulada(
             "Municipio": "first",
             "Origen": "first",
             "QC": _aggregate_qc,
-            "Link": "first",
             "Fecha": "count",
         })
         .reset_index()
         .rename(columns={"Fecha": "Dias_con_datos"})
     )
+
+    target_fecha = (
+        fecha_fin.strftime("%Y-%m-%d")
+        if hasattr(fecha_fin, "strftime")
+        else (
+            str(fecha_fin).strip()[:10]
+            if fecha_fin
+            else str(daily["Fecha"].astype(str).max()).strip()[:10]
+        )
+    )
+    acum["Link"] = [
+        _build_wu_link(str(est), target_fecha) for est in acum["Estacion"]
+    ]
 
     over = acum[acum["Precipitacion (mm)"] >= umbral_mm].copy()
 

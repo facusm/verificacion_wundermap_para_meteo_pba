@@ -70,11 +70,16 @@ class RunMetrics:
     detalle_errores: list = field(default_factory=list)
 
 
-def _build_wu_link(station_id: str, fecha: str) -> str:
-    """Construye el enlace al gráfico diario de WU."""
+def _build_wu_link(station_id: str, fecha) -> str:
+    """Construye el enlace al gráfico diario de WU para una fecha YYYY-MM-DD."""
+    sid = str(station_id).strip()
+    if isinstance(fecha, (date, datetime)):
+        fecha_str = fecha.strftime("%Y-%m-%d")
+    else:
+        fecha_str = str(fecha).strip()[:10]
     return (
-        f"https://www.wunderground.com/dashboard/pws/{station_id}"
-        f"/graph/{fecha}/{fecha}/daily"
+        f"https://www.wunderground.com/dashboard/pws/{sid}"
+        f"/graph/{fecha_str}/{fecha_str}/daily"
     )
 
 

@@ -14,6 +14,7 @@ from openpyxl.styles import Font, PatternFill, Alignment
 from openpyxl.utils import get_column_letter
 
 from src.geo import ZONA_ORDER
+from src.scraper import _build_wu_link
 
 
 # ─── Estilos ──────────────────────────────────────────────────────────
@@ -93,6 +94,46 @@ def _zona_sort_key(zona: str) -> int:
         return 999
 
 
+def _normalize_wu_links(
+    df: pd.DataFrame,
+    default_fecha: str = "",
+    force_default_fecha: bool = False,
+) -> pd.DataFrame:
+    """
+    Asegura URLs de WU con fecha explícita (/graph/YYYY-MM-DD/YYYY-MM-DD/daily).
+    """
+    if df.empty or "Estacion" not in df.columns:
+        return df
+
+    df = df.copy()
+    if force_default_fecha and default_fecha:
+        df["Link"] = [
+            _build_wu_link(str(est), default_fecha) for est in df["Estacion"]
+        ]
+        return df
+
+    fechas = df["Fecha"] if "Fecha" in df.columns else [default_fecha] * len(df)
+    if "Link" not in df.columns:
+        df["Link"] = [
+            _build_wu_link(str(est), str(fch) if fch and not pd.isna(fch) else default_fecha)
+            for est, fch in zip(df["Estacion"], fechas)
+        ]
+        return df
+
+    normalized = []
+    for est, fch, cur in zip(df["Estacion"], fechas, df["Link"]):
+        cur_str = "" if pd.isna(cur) else str(cur).strip()
+        target_fch = str(fch).strip()[:10] if fch and not pd.isna(fch) else default_fecha
+        if (not cur_str) or (
+            "wunderground.com/dashboard/pws/" in cur_str and "/graph/" not in cur_str
+        ):
+            normalized.append(_build_wu_link(str(est), target_fch) if target_fch else cur_str)
+        else:
+            normalized.append(cur_str)
+    df["Link"] = normalized
+    return df
+
+
 # ═══════════════════════════════════════════════════════════════════════
 # EXCEL DE PRECIPITACIÓN
 # ═══════════════════════════════════════════════════════════════════════
@@ -124,6 +165,7 @@ def export_precipitacion(
         cols_order = ["Zona DC", "Municipio", "Estacion", "Origen", "QC", "Precipitacion (mm)", "Link"]
         for fecha in sorted(pp_diaria["Fecha"].unique()):
             df_fecha = pp_diaria[pp_diaria["Fecha"] == fecha].copy()
+            df_fecha = _normalize_wu_links(df_fecha, default_fecha=str(fecha))
             df_fecha = df_fecha[[c for c in cols_order if c in df_fecha.columns]]
             df_fecha.sort_values(
                 ["Zona DC", "Precipitacion (mm)"],
@@ -139,7 +181,12 @@ def export_precipitacion(
     if not pp_acumulada.empty:
         ws_acum = wb.create_sheet(title="Acumulado_Total")
         cols_acum = ["Zona DC", "Municipio", "Estacion", "Origen", "QC", "Dias_con_datos", "Precipitacion (mm)", "Link"]
-        df_acum = pp_acumulada[[c for c in cols_acum if c in pp_acumulada.columns]].copy()
+        df_acum = _normalize_wu_links(
+            pp_acumulada,
+            default_fecha=str(fecha_fin) if fecha_fin else "",
+            force_default_fecha=bool(fecha_fin),
+        )
+        df_acum = df_acum[[c for c in cols_acum if c in df_acum.columns]].copy()
         _df_to_sheet(ws_acum, df_acum.reset_index(drop=True), round_precip=True)
 
     # Hojas por Zona DC (opcional)
@@ -150,6 +197,7 @@ def export_precipitacion(
         )
         for zona in zonas_afectadas:
             df_zona = pp_diaria[pp_diaria["Zona DC"] == zona].copy()
+            df_zona = _normalize_wu_links(df_zona)
             df_zona = df_zona[[c for c in cols_zona if c in df_zona.columns]]
             df_zona.sort_values(
                 ["Fecha", "Precipitacion (mm)"],
@@ -185,7 +233,8 @@ def export_viento(
     ws_resumen.title = "Resumen_por_Zona_DC"
     if not viento_resumen.empty:
         cols_res = ["Zona DC", "Municipio", "Estacion", "Origen", "QC", "Fecha", "Hora_local", "Rafaga_max (km/h)", "Link"]
-        df_res = viento_resumen[[c for c in cols_res if c in viento_resumen.columns]].copy()
+        df_res = _normalize_wu_links(viento_resumen)
+        df_res = df_res[[c for c in cols_res if c in df_res.columns]].copy()
         _df_to_sheet(ws_resumen, df_res.reset_index(drop=True))
     else:
         ws_resumen.cell(row=1, column=1, value="Sin registros de viento sobre umbral")
@@ -195,6 +244,7 @@ def export_viento(
         cols_det = ["Zona DC", "Municipio", "Estacion", "Origen", "QC", "Hora_local", "Viento_medio (km/h)", "Rafagas (km/h)", "Link"]
         for fecha in sorted(viento_detalle["Fecha"].unique()):
             df_fecha = viento_detalle[viento_detalle["Fecha"] == fecha].copy()
+            df_fecha = _normalize_wu_links(df_fecha, default_fecha=str(fecha))
             df_fecha = df_fecha[[c for c in cols_det if c in df_fecha.columns]]
             df_fecha.sort_values(
                 ["Zona DC", "Rafagas (km/h)"],
