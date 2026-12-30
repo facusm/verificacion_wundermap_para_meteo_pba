@@ -31,6 +31,7 @@ HEADERS = {
 }
 
 WU_API_BASE = "https://api.weather.com/v2/pws/history/all"
+WU_API_OBS_1DAY_BASE = "https://api.weather.com/v2/pws/observations/all/1day"
 WU_API_DAILY_BASE = "https://api.weather.com/v2/pws/history/daily"
 
 MAX_PREVIOUS_DAYS_FOR_ALL = 3
@@ -64,6 +65,7 @@ class RunMetrics:
     sin_datos: int = 0
     errores: int = 0
     metodo_api: int = 0
+    metodo_1day: int = 0
     metodo_daily: int = 0
     metodo_html: int = 0
     mode: str = "all"
@@ -184,6 +186,9 @@ def _fetch_via_api(station_id: str, fecha: str) -> Tuple[Optional[pd.DataFrame],
                 WU_API_BASE, params=params, headers=HEADERS, timeout=TIMEOUT
             )
 
+        if resp.status_code == 204:
+            return None, None
+
         resp.raise_for_status()
         data = resp.json()
     except Exception:
@@ -193,11 +198,43 @@ def _fetch_via_api(station_id: str, fecha: str) -> Tuple[Optional[pd.DataFrame],
     if not observations:
         return None, None
 
+    return _parse_all_observations(
+        observations,
+        station_id=station_id,
+        fecha=fecha,
+        source_label="api_json (units=m)",
+        filter_by_date=False,
+    )
+
+
+def _parse_all_observations(
+    observations: list[dict],
+    station_id: str,
+    fecha: str,
+    source_label: str = "api_json (units=m)",
+    filter_by_date: bool = False,
+) -> Tuple[Optional[pd.DataFrame], Optional[dict]]:
+    """
+    Parsea observaciones sub-horarias (history/all u observations/all/1day),
+    aplicando filtro estricto por fecha cuando filter_by_date=True y compactación diaria.
+    """
+    if not observations:
+        return None, None
+
+    target_date = (
+        fecha.strftime("%Y-%m-%d")
+        if isinstance(fecha, (date, datetime))
+        else str(fecha).strip()[:10]
+    )
+
     rows = []
     raw_sample = None
     for obs in observations:
-        metric = obs.get("metric", {})
-        obs_time = obs.get("obsTimeLocal", "")
+        metric = obs.get("metric") or {}
+        obs_time = obs.get("obsTimeLocal", "") or ""
+        if filter_by_date and not obs_time.startswith(target_date):
+            continue
+
         try:
             hora = datetime.fromisoformat(obs_time).strftime("%H:%M")
         except (ValueError, TypeError):
@@ -210,7 +247,7 @@ def _fetch_via_api(station_id: str, fecha: str) -> Tuple[Optional[pd.DataFrame],
 
         if raw_sample is None and (precip is not None or wind_speed is not None or wind_gust is not None):
             raw_sample = {
-                "source": "api_json (units=m)",
+                "source": source_label,
                 "obsTimeLocal": obs_time,
                 "raw_precipTotal_mm": precip,
                 "raw_windspeedAvg_kmh": wind_speed,
@@ -231,9 +268,71 @@ def _fetch_via_api(station_id: str, fecha: str) -> Tuple[Optional[pd.DataFrame],
 
     rows = _compact_station_day_records(rows)
     df = pd.DataFrame(rows)
-    df["Fecha"] = fecha
+    df["Fecha"] = target_date
     df["Estacion"] = station_id
     return df, raw_sample
+
+
+def _parse_observations_1day(
+    observations: list[dict],
+    station_id: str,
+    target_date,
+) -> Tuple[Optional[pd.DataFrame], Optional[dict]]:
+    """
+    Parsea /v2/pws/observations/all/1day filtrando estrictamente los registros cuya
+    obsTimeLocal pertenezca a target_date (YYYY-MM-DD), evitando mezclar datos de ayer.
+    """
+    return _parse_all_observations(
+        observations,
+        station_id=station_id,
+        fecha=target_date,
+        source_label="api_1day (units=m)",
+        filter_by_date=True,
+    )
+
+
+def _fetch_via_1day_api(
+    station_id: str,
+    fecha: str,
+) -> Tuple[Optional[pd.DataFrame], Optional[dict]]:
+    """
+    Obtiene observaciones en tiempo real del día en curso vía /v2/pws/observations/all/1day
+    (Cache-Control de pocos segundos en Weather.com, evitando el congelamiento de 24 h de history/all).
+    Filtra estrictamente por fecha (YYYY-MM-DD).
+    """
+    api_key = get_wu_api_key()
+    params = {
+        "stationId": station_id,
+        "format": "json",
+        "units": "m",
+        "numericPrecision": "decimal",
+        "apiKey": api_key,
+    }
+
+    try:
+        resp = requests.get(
+            WU_API_OBS_1DAY_BASE, params=params, headers=HEADERS, timeout=TIMEOUT
+        )
+        if resp.status_code == 401:
+            api_key = get_wu_api_key(force_refresh=True)
+            params["apiKey"] = api_key
+            resp = requests.get(
+                WU_API_OBS_1DAY_BASE, params=params, headers=HEADERS, timeout=TIMEOUT
+            )
+
+        if resp.status_code == 204:
+            return None, None
+
+        resp.raise_for_status()
+        data = resp.json()
+    except Exception:
+        return None, None
+
+    observations = data.get("observations")
+    if not observations:
+        return None, None
+
+    return _parse_observations_1day(observations, station_id=station_id, target_date=fecha)
 
 
 def _parse_daily_observations(
@@ -432,16 +531,39 @@ def _fetch_via_html(station_id: str, fecha: str) -> Tuple[Optional[pd.DataFrame]
     return df, raw_sample
 
 
-def fetch_station_day(station_id: str, fecha: str) -> ScrapeResult:
+def fetch_station_day(
+    station_id: str,
+    fecha: str,
+    is_today: Optional[bool] = None,
+) -> ScrapeResult:
     """
     Obtiene datos de una estación para un día.
-    Prioriza la API JSON; si falla, usa HTML como fallback.
+    - Si fecha corresponde al día en curso (hoy_ar), consulta primero
+      /v2/pws/observations/all/1day (en vivo, sin caché CDN de 24 h) con filtro
+      estricto por fecha y fallback automático a history/all.
+    - Para días previos, prioriza history/all y usa HTML como fallback.
     Reintentos con backoff exponencial.
     """
     import time
 
+    if is_today is None:
+        is_today = str(fecha).strip()[:10] == datetime.now(TZ_AR).strftime("%Y-%m-%d")
+
     for attempt in range(MAX_RETRIES):
-        # 1. Intentar API JSON estructurada primero
+        # 0. Si es hoy_ar, priorizar observations/all/1day (datos frescos en tiempo real)
+        if is_today:
+            df_1d, raw_sample_1d = _fetch_via_1day_api(station_id, fecha)
+            if df_1d is not None and not df_1d.empty:
+                return ScrapeResult(
+                    station_id=station_id,
+                    fecha=fecha,
+                    status="ok",
+                    df=df_1d,
+                    source_method="api_1day",
+                    raw_sample=raw_sample_1d,
+                )
+
+        # 1. Intentar API JSON history/all (fallback para hoy o principal para días previos)
         df, raw_sample = _fetch_via_api(station_id, fecha)
         if df is not None and not df.empty:
             return ScrapeResult(
@@ -532,7 +654,7 @@ def plan_scrape_strategy(
     fecha_fin: date,
     hoy_ar: Optional[date] = None,
     max_previous_days_for_all: int = MAX_PREVIOUS_DAYS_FOR_ALL,
-    daily_supports_today: bool = True,
+    daily_supports_today: bool = False,
 ) -> dict:
     """
     Determina dinámicamente la estrategia de extracción entre history/all y history/daily.
@@ -600,7 +722,9 @@ def scrape_date_range(
     """
     Ejecuta el scraping concurrente eligiendo dinámicamente history/all o history/daily.
     """
-    strategy = plan_scrape_strategy(fecha_inicio, fecha_fin, hoy_ar=hoy_ar)
+    hoy_ref = hoy_ar if hoy_ar is not None else datetime.now(TZ_AR).date()
+    hoy_str = hoy_ref.strftime("%Y-%m-%d")
+    strategy = plan_scrape_strategy(fecha_inicio, fecha_fin, hoy_ar=hoy_ref)
     metrics = RunMetrics(mode=strategy["mode"])
     all_dfs = []
 
@@ -622,7 +746,7 @@ def scrape_date_range(
                 fut = executor.submit(fetch_station_daily, sid, arg1, arg2)
                 label = f"{arg1.strftime('%Y-%m-%d')}..{arg2.strftime('%Y-%m-%d')}"
             else:
-                fut = executor.submit(fetch_station_day, sid, arg1)
+                fut = executor.submit(fetch_station_day, sid, arg1, arg1 == hoy_str)
                 label = arg1
             futures[fut] = (sid, label)
 
@@ -636,6 +760,9 @@ def scrape_date_range(
                     metrics.ok += 1
                     if result.source_method == "api_daily":
                         metrics.metodo_daily += 1
+                    elif result.source_method == "api_1day":
+                        metrics.metodo_1day += 1
+                        metrics.metodo_api += 1
                     elif result.source_method == "api_json":
                         metrics.metodo_api += 1
                     else:

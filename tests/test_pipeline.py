@@ -36,7 +36,9 @@ from src.scraper import (
     generate_date_range,
     _build_wu_link,
     _compact_station_day_records,
+    _parse_observations_1day,
     _parse_daily_observations,
+    fetch_station_day,
     split_date_chunks,
     plan_scrape_strategy,
 )
@@ -234,6 +236,124 @@ class TestScraper:
         compacted = _compact_station_day_records(records, wind_keep_threshold=25.0)
         assert len(compacted) >= 1
         assert len(compacted) <= 2
+
+    def test_parse_observations_1day_filters_only_target_date(self):
+        observations = [
+            # Registros de ayer (ventana móvil 24h) que DEBEN descartarse
+            {
+                "obsTimeLocal": "2026-12-29 22:15:00",
+                "qcStatus": 1,
+                "metric": {
+                    "precipTotal": 45.0,
+                    "windspeedAvg": 55.0,
+                    "windgustHigh": 95.0,
+                },
+            },
+            {
+                "obsTimeLocal": "2026-12-29 23:55:00",
+                "qcStatus": 1,
+                "metric": {
+                    "precipTotal": 48.2,
+                    "windspeedAvg": 40.0,
+                    "windgustHigh": 78.0,
+                },
+            },
+            # Registros de hoy (hoy_ar = 2026-12-30) que DEBEN conservarse
+            {
+                "obsTimeLocal": "2026-12-30 08:04:52",
+                "qcStatus": -1,
+                "metric": {
+                    "precipTotal": 0.0,
+                    "windspeedAvg": 12.0,
+                    "windgustHigh": 18.5,
+                },
+            },
+            {
+                "obsTimeLocal": "2026-12-30 14:49:53",
+                "qcStatus": -1,
+                "metric": {
+                    "precipTotal": 0.33,
+                    "windspeedAvg": 26.8,
+                    "windgustHigh": 61.2,
+                },
+            },
+        ]
+
+        df, sample = _parse_observations_1day(observations, "ISANAN116", "2026-12-30")
+        assert df is not None
+        assert not df.empty
+        assert list(df["Fecha"].unique()) == ["2026-12-30"]
+        assert list(df["Estacion"].unique()) == ["ISANAN116"]
+        assert df["Rafagas (km/h)"].max() == pytest.approx(61.2, rel=1e-4)
+        assert df["Precipitacion (mm)"].max() == pytest.approx(0.33, rel=1e-4)
+        assert "14:49" in set(df["Hora_local"])
+        assert "22:15" not in set(df["Hora_local"])
+        assert "23:55" not in set(df["Hora_local"])
+        assert sample is not None
+        assert sample["source"] == "api_1day (units=m)"
+
+        # Si todos los registros son de ayer, no debe devolver nada para hoy
+        only_yesterday = observations[:2]
+        df_none, sample_none = _parse_observations_1day(only_yesterday, "ISANAN116", "2026-12-30")
+        assert df_none is None
+        assert sample_none is None
+
+    def test_fetch_station_day_prioritizes_1day_for_today_with_fallback(self, monkeypatch):
+        import src.scraper as scraper_mod
+
+        df_1day = pd.DataFrame({
+            "Hora_local": ["14:49"],
+            "Viento_medio (km/h)": [26.8],
+            "Rafagas (km/h)": [61.2],
+            "Precipitacion (mm)": [0.33],
+            "qcStatus": [-1],
+            "Fecha": ["2026-12-30"],
+            "Estacion": ["ISANAN116"],
+        })
+        df_hist = pd.DataFrame({
+            "Hora_local": ["05:14"],
+            "Viento_medio (km/h)": [20.0],
+            "Rafagas (km/h)": [40.0],
+            "Precipitacion (mm)": [0.0],
+            "qcStatus": [-1],
+            "Fecha": ["2026-12-30"],
+            "Estacion": ["ISANAN116"],
+        })
+
+        calls = []
+
+        def fake_1day(sid, fecha):
+            calls.append(("1day", sid, fecha))
+            return df_1day, {"source": "api_1day"}
+
+        def fake_hist(sid, fecha):
+            calls.append(("hist", sid, fecha))
+            return df_hist, {"source": "api_json"}
+
+        monkeypatch.setattr(scraper_mod, "_fetch_via_1day_api", fake_1day)
+        monkeypatch.setattr(scraper_mod, "_fetch_via_api", fake_hist)
+        monkeypatch.setattr(scraper_mod, "_fetch_via_html", lambda sid, f: (None, None))
+
+        # 1. Para hoy: prioriza observations/all/1day sin llamar a history/all
+        res_today = fetch_station_day("ISANAN116", "2026-12-30", is_today=True)
+        assert res_today.status == "ok"
+        assert res_today.source_method == "api_1day"
+        assert calls == [("1day", "ISANAN116", "2026-12-30")]
+
+        # 2. Para hoy con fallo en 1day: fallback automático a history/all
+        calls.clear()
+        monkeypatch.setattr(scraper_mod, "_fetch_via_1day_api", lambda sid, f: (calls.append(("1day_fail", sid, f)) or (None, None)))
+        res_fallback = fetch_station_day("ISANAN116", "2026-12-30", is_today=True)
+        assert res_fallback.status == "ok"
+        assert res_fallback.source_method == "api_json"
+        assert calls == [("1day_fail", "ISANAN116", "2026-12-30"), ("hist", "ISANAN116", "2026-12-30")]
+
+        # 3. Para día previo (is_today=False): va directo a history/all sin llamar a 1day
+        calls.clear()
+        res_prev = fetch_station_day("ISANAN116", "2026-12-29", is_today=False)
+        assert res_prev.status == "ok"
+        assert res_prev.source_method == "api_json"
+        assert calls == [("hist", "ISANAN116", "2026-12-29")]
 
     def test_parse_daily_observations(self):
         observations = [
@@ -745,6 +865,61 @@ class TestFoliumAndMunicipios:
         m = folium.Map(location=[-36.5, -59.5], zoom_start=7)
         assert m is not None
         assert callable(st_folium)
+
+    def test_zona_dc_labels_render_circle_marker_tooltip_without_marker(self):
+        import folium
+        import app
+        from src.geo import load_zonas_simple
+
+        m = folium.Map(location=[-36.5, -59.5], zoom_start=7)
+        simple_path = ROOT / "data" / "zonas_dc_pba_simple.geojson"
+        if simple_path.exists():
+            geojson_data = load_zonas_simple(ROOT / "data")
+        else:
+            geojson_data = {
+                "type": "FeatureCollection",
+                "features": [
+                    {
+                        "type": "Feature",
+                        "properties": {"zona_dc": z},
+                        "geometry": {
+                            "type": "Polygon",
+                            "coordinates": [[
+                                [-60.0 + i * 0.1, -36.0],
+                                [-59.9 + i * 0.1, -36.0],
+                                [-59.9 + i * 0.1, -35.9],
+                                [-60.0 + i * 0.1, -35.9],
+                                [-60.0 + i * 0.1, -36.0],
+                            ]],
+                        },
+                    }
+                    for i, z in enumerate(ZONA_ORDER)
+                ],
+            }
+
+        app.add_zona_dc_labels(m, geojson_data)
+        html = m.get_root().render()
+
+        # CSS de tooltip transparente sin flecha ni caja
+        assert ".zona-dc-label" in html
+        assert ".zona-dc-label::before" in html
+        assert "background: transparent !important" in html
+
+        # CircleMarker invisible + Tooltip permanente con los 12 números romanos
+        import re
+        assert "L.circleMarker" in html
+        assert '"className": "zona-dc-label"' in html or "'className': 'zona-dc-label'" in html
+        for zona in ZONA_ORDER:
+            roman = zona.replace("Zona ", "").strip()
+            assert re.search(rf"<div>\s*{re.escape(roman)}\s*</div>", html), f"Falta etiqueta romana {roman} en HTML"
+
+        # No debe usar L.marker ni DivIcon (que generaban íconos rotos "Mar" en Folium 1.0)
+        assert "L.marker(" not in html
+        assert "L.divIcon" not in html
+
+        app_source = (ROOT / "app.py").read_text(encoding="utf-8")
+        assert "folium.Marker(" not in app_source
+        assert "DivIcon(" not in app_source
 
     def test_enrich_with_municipios_fallback_logic(self):
         from src.stations import enrich_with_municipios

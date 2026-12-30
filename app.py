@@ -79,6 +79,73 @@ def should_bypass_scrape_cache(fecha_inicio, fecha_fin, hoy_ar_date) -> bool:
     return fecha_inicio <= hoy_ar_date <= fecha_fin
 
 
+def add_zona_dc_labels(m, geojson_data: dict):
+    """
+    Agrega las etiquetas con números romanos (I a XII) sobre cada Zona DC
+    usando CircleMarker invisible + Tooltip permanente con CSS dedicado
+    (.zona-dc-label), evitando folium.Marker/DivIcon y sus íconos rotos en Folium 1.0.
+    """
+    import folium
+    from shapely.geometry import shape
+
+    label_css = folium.Element(
+        """
+        <style>
+        .zona-dc-label,
+        .leaflet-tooltip.zona-dc-label {
+            background: transparent !important;
+            border: none !important;
+            box-shadow: none !important;
+            padding: 0 !important;
+            margin: 0 !important;
+            pointer-events: none !important;
+            font-size: 13px !important;
+            font-weight: 700 !important;
+            color: #1f2937 !important;
+            text-shadow: -1px -1px 0 #fff, 1px -1px 0 #fff, -1px 1px 0 #fff, 1px 1px 0 #fff !important;
+            white-space: nowrap !important;
+        }
+        .zona-dc-label::before,
+        .leaflet-tooltip.zona-dc-label::before {
+            display: none !important;
+            border: none !important;
+        }
+        </style>
+        """
+    )
+    m.get_root().header.add_child(label_css)
+
+    fg_labels = folium.FeatureGroup(name="Etiquetas Zonas DC", show=True)
+    for feature in geojson_data.get("features", []):
+        props = feature.get("properties", {})
+        zona_name = props.get("zona_dc", "")
+        roman = zona_name.replace("Zona ", "").strip()
+        if not roman:
+            continue
+        geom = shape(feature["geometry"])
+        rep_pt = geom.representative_point()
+
+        cm = folium.CircleMarker(
+            location=[rep_pt.y, rep_pt.x],
+            radius=0,
+            stroke=False,
+            fill=False,
+            opacity=0,
+            fill_opacity=0,
+        )
+        folium.Tooltip(
+            roman,
+            permanent=True,
+            sticky=False,
+            direction="center",
+            class_name="zona-dc-label",
+        ).add_to(cm)
+        cm.add_to(fg_labels)
+
+    fg_labels.add_to(m)
+    return fg_labels
+
+
 # ═══════════════════════════════════════════════════════════════════════
 # SIDEBAR
 # ═══════════════════════════════════════════════════════════════════════
@@ -639,7 +706,6 @@ if "df_raw" in st.session_state and st.session_state["df_raw"] is not None:
         try:
             import folium
             from streamlit_folium import st_folium
-            from shapely.geometry import shape
 
             # Mapa base OpenStreetMap (libre, sin API key)
             m = folium.Map(
@@ -690,30 +756,7 @@ if "df_raw" in st.session_state and st.session_state["df_raw"] is not None:
                 ).add_to(m)
 
                 # Etiquetas con números romanos (I a XII) centradas en cada polígono
-                fg_labels = folium.FeatureGroup(name="Etiquetas Zonas DC", show=True)
-                for feature in geojson_data.get("features", []):
-                    props = feature.get("properties", {})
-                    zona_name = props.get("zona_dc", "")
-                    roman = zona_name.replace("Zona ", "").strip()
-                    geom = shape(feature["geometry"])
-                    rep_pt = geom.representative_point()
-
-                    label_html = (
-                        f'<div style="'
-                        f'font-size: 13px; font-weight: bold; color: #1f2937; '
-                        f'text-shadow: -1px -1px 0 #fff, 1px -1px 0 #fff, -1px 1px 0 #fff, 1px 1px 0 #fff; '
-                        f'pointer-events: none; text-align: center; white-space: nowrap;'
-                        f'">{roman}</div>'
-                    )
-                    folium.Marker(
-                        location=[rep_pt.y, rep_pt.x],
-                        icon=folium.DivIcon(
-                            html=label_html,
-                            icon_size=(30, 20),
-                            icon_anchor=(15, 10),
-                        ),
-                    ).add_to(fg_labels)
-                fg_labels.add_to(m)
+                add_zona_dc_labels(m, geojson_data)
 
             except FileNotFoundError:
                 st.warning("No se encontró el GeoJSON simplificado para el mapa.")

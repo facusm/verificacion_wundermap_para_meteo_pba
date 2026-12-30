@@ -38,7 +38,24 @@ def consolidate_raw_data(
     if not dfs:
         return _empty_consolidated()
 
-    df = pd.concat(dfs, ignore_index=True)
+    # Normalizar dtypes numéricos antes de concatenar para evitar FutureWarning de Pandas
+    # en columnas all-NA (p. ej. estaciones sin ráfagas registradas) y ahorrar RAM pico
+    valid_dfs = []
+    for d in dfs:
+        if d is None or d.empty:
+            continue
+        d_norm = d.copy()
+        for col in ["Viento_medio (km/h)", "Rafagas (km/h)", "Precipitacion (mm)"]:
+            if col in d_norm.columns:
+                d_norm[col] = pd.to_numeric(d_norm[col], errors="coerce").astype("float32")
+        if "qcStatus" in d_norm.columns:
+            d_norm["qcStatus"] = pd.to_numeric(d_norm["qcStatus"], errors="coerce").astype("float32")
+        valid_dfs.append(d_norm)
+
+    if not valid_dfs:
+        return _empty_consolidated()
+
+    df = pd.concat(valid_dfs, ignore_index=True)
 
     # Mapear datos desde el catálogo
     zona_map = {st["station_id"]: st["zona_dc"] for st in catalog}
@@ -51,13 +68,13 @@ def consolidate_raw_data(
     df["Origen"] = df["Estacion"].map(origen_map).fillna("descubierta")
 
     # Fallback de QC: si la fila no trae qcStatus (o es None), toma el qc_status del catálogo
-    catalog_qc = df["Estacion"].map(qc_map)
+    catalog_qc = pd.to_numeric(df["Estacion"].map(qc_map), errors="coerce").astype("float32")
     if "qcStatus" in df.columns:
-        merged_qc = df["qcStatus"].combine_first(catalog_qc)
-        df["QC"] = pd.to_numeric(merged_qc, errors="coerce").fillna(1).astype("Int8")
+        merged_qc = df["qcStatus"].fillna(catalog_qc)
+        df["QC"] = merged_qc.fillna(1).astype("Int8")
         df.drop(columns=["qcStatus"], inplace=True)
     else:
-        df["QC"] = pd.to_numeric(catalog_qc, errors="coerce").fillna(1).astype("Int8")
+        df["QC"] = catalog_qc.fillna(1).astype("Int8")
 
     # Agregar link antes de convertir Estacion/Fecha a category
     df["Link"] = [
